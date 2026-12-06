@@ -94,7 +94,8 @@ def _default_preventions(module_slug: str, attack_vector: str) -> List[str]:
 def _serialize_db_article_for_pool(art: CyberThreatArticle) -> Dict[str, Any]:
     defense = art.osivault_defense or {}
     return {
-        "external_id": art.external_id,
+        "id": art.slug_id or str(art.id),
+        "external_id": art.slug_id or str(art.id),
         "title": art.title,
         "category": art.category or "Zero-Day CVE",
         "severity": art.severity or "HIGH",
@@ -102,14 +103,14 @@ def _serialize_db_article_for_pool(art: CyberThreatArticle) -> Dict[str, Any]:
         "cve": art.cve,
         "mitreId": art.mitre_id or "T1190",
         "mitreTactic": art.mitre_tactic or "Initial Access",
-        "source": art.source_name,
+        "source": art.source,
         "sourceUrl": art.source_url,
         "publishedAt": art.published_at.isoformat() if art.published_at else dj_timezone.now().isoformat(),
         "attackVector": art.attack_vector or "Remote Application / Identity Exploitation",
         "affectedEntities": art.affected_entities or ["Enterprise Infrastructure"],
         "summary": art.summary or art.title,
         "osivaultDefense": defense,
-        "db_article_id": art.id,
+        "db_article_id": str(art.id),
     }
 
 
@@ -418,7 +419,7 @@ def generate_weekly_analysis_report(
                 article=threat_meta.get("article"),
                 rank=rank,
                 date_slot=week_info["date_slot_label"],
-                source_article_url=str(threat_meta.get("source_article_url") or "")[:500],
+                source_article_url=str(threat_meta.get("source_article_url") or "")[:1020],
                 title=threat_meta["title"][:510],
                 category=threat_meta["category"],
                 severity=threat_meta["severity"],

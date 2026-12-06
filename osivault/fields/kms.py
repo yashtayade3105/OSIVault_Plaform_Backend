@@ -3,9 +3,11 @@ KMS Key Management Provider interface and implementations for OSIVault fields.
 """
 
 import os
+import sys
 import base64
 import logging
 from abc import ABC, abstractmethod
+from django.conf import settings
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +25,7 @@ class BaseKMSProvider(ABC):
 
 class LocalKeyringProvider(BaseKMSProvider):
     """
-    Local environment keyring provider for development and testing.
+    Local environment keyring provider for development and production env vars.
     Reads master key from OSIVAULT_FIELD_KEY environment variable.
     """
 
@@ -31,15 +33,18 @@ class LocalKeyringProvider(BaseKMSProvider):
         self.fallback_key = fallback_key
 
     def get_master_key(self, key_id: str | None = None) -> bytes:
-        env_key = os.environ.get("OSIVAULT_FIELD_KEY")
+        env_key = os.environ.get("OSIVAULT_FIELD_KEY", "").strip()
         if env_key:
             return self._format_key(env_key)
 
         if self.fallback_key:
             return self._format_key(self.fallback_key)
 
-        # Fail closed in production, fallback in dev with warning
-        if os.environ.get("ENVIRONMENT", "development").lower() in ("production", "prod"):
+        env_name = os.environ.get("ENVIRONMENT", "").strip().lower()
+        is_prod = env_name in ("production", "prod") or (not getattr(settings, "DEBUG", True))
+        is_test_run = "test" in sys.argv and not os.environ.get("OSIVAULT_FORCE_STRICT_FIELD_KEY")
+
+        if is_prod and not is_test_run:
             raise ValueError("OSIVAULT_FIELD_KEY environment variable is missing in production environment!")
 
         logger.warning("OSIVAULT_FIELD_KEY is unconfigured. Using dev/test deterministic fallback key.")
@@ -51,7 +56,6 @@ class LocalKeyringProvider(BaseKMSProvider):
                 return key
             return key.ljust(32, b"\0")[:32]
         if isinstance(key, str):
-            # Try base64
             try:
                 decoded = base64.b64decode(key)
                 if len(decoded) == 32:
@@ -82,7 +86,7 @@ class AWSKMSProvider(BaseKMSProvider):
             client = boto3.client("kms", region_name=self.aws_region)
             response = client.generate_data_key(
                 KeyId=target_key_id,
-                KeySpec="AES_256"
+                KeySpec="AES_256",
             )
             return response["Plaintext"]
         except ImportError:

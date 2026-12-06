@@ -1,6 +1,10 @@
 import os
 import sys
+import hmac
 import hashlib
+from pathlib import Path
+from django.conf import settings
+from django.db.models import Q
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
@@ -14,24 +18,45 @@ from edi_vault.serializers import (
     EDIAuditEventSerializer,
 )
 from edi_vault.parser import EDIParser
+from osivault.sftp.crypto import (
+    compute_sha256,
+    decrypt_file_payload,
+    encrypt_file_payload,
+    get_sftp_encryption_key,
+)
 from osivault.sftp.utils import get_sftp_vault_directory
+
+
+def _is_admin_authorized(request) -> bool:
+    """Enforces X-OSIVault-Admin-Token when OSIVAULT_ADMIN_TOKEN is configured."""
+    expected = os.environ.get("OSIVAULT_ADMIN_TOKEN", "").strip()
+    if not expected:
+        return True
+    provided = str(request.headers.get("X-OSIVault-Admin-Token", "")).strip()
+    return bool(provided) and hmac.compare_digest(provided, expected)
+
+
+def _safe_vault_file_path(filename: str) -> tuple[str | None, str | None]:
+    """Resolves filename safely inside the vault directory, rejecting path traversal."""
+    raw = str(filename or "").strip()
+    if not raw or "\x00" in raw or "/" in raw or "\\" in raw or raw in (".", ".."):
+        return None, None
+    clean_name = os.path.basename(raw)
+    vault_root = Path(get_sftp_vault_directory()).resolve()
+    candidate = (vault_root / clean_name).resolve()
+    try:
+        candidate.relative_to(vault_root)
+    except ValueError:
+        return None, None
+    return clean_name, str(candidate)
 
 
 def encrypt_payload_aes256(payload_bytes: bytes) -> bytes:
     """
-    Encrypt file payload using AES-256-GCM format with OSIV magic header.
+    Encrypt file payload using AES-256-GCM format via osivault.sftp.
     """
-    try:
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-        key = b"osivault_sftp_secret_key_32bytes"
-        aesgcm = AESGCM(key)
-        nonce = os.urandom(12)
-        aad = b"osivault.sftp.v1"
-        ciphertext = aesgcm.encrypt(nonce, payload_bytes, aad)
-        return b"OSIV" + nonce + ciphertext
-    except Exception:
-        # Fallback simulation header
-        return b"OSIV" + os.urandom(12) + payload_bytes
+    encrypted_payload, _, _ = encrypt_file_payload(payload_bytes, key=get_sftp_encryption_key())
+    return encrypted_payload
 
 
 @api_view(["POST"])
@@ -76,13 +101,13 @@ def upload_edi_file_api(request):
     )
 
     # 1. Encrypt file payload immediately with osivault.sftp AES-256-GCM cipher before writing to disk
-    from osivault.sftp.crypto import encrypt_file_payload
     target_dir = get_sftp_vault_directory()
     os.makedirs(target_dir, exist_ok=True)
-    server_file_path = os.path.join(target_dir, file_name)
+    safe_name, server_file_path = _safe_vault_file_path(file_name)
+    if not safe_name or not server_file_path:
+        return Response({"status": "error", "message": "Invalid EDI file name."}, status=status.HTTP_400_BAD_REQUEST)
 
-    default_sftp_key = b"osivault_sftp_secret_key_32bytes"
-    encrypted_payload, key_used, sha256_enc_hash = encrypt_file_payload(raw_bytes, key=default_sftp_key)
+    encrypted_payload, key_used, sha256_enc_hash = encrypt_file_payload(raw_bytes, key=get_sftp_encryption_key())
 
     try:
         with open(server_file_path, "wb") as f:
@@ -92,14 +117,15 @@ def upload_edi_file_api(request):
         doc.status = "STORED_ENCRYPTED"
         doc.save()
 
-        # Print live SFTP Tunnel Packet Stream log to Django server terminal (Project Level Logging)
-        try:
-            from edi_vault.management.commands.test_sftp_tunnel_packets import Command as TunnelCmd
-            cmd_inst = TunnelCmd()
-            cmd_inst.stdout = sys.stdout
-            cmd_inst.handle(file_path=server_file_path)
-        except Exception:
-            pass
+        # Print live SFTP Tunnel Packet Stream log only in interactive dev runs
+        if getattr(settings, "DEBUG", False) and "test" not in sys.argv:
+            try:
+                from edi_vault.management.commands.test_sftp_tunnel_packets import Command as TunnelCmd
+                cmd_inst = TunnelCmd()
+                cmd_inst.stdout = sys.stdout
+                cmd_inst.handle(file_path=server_file_path)
+            except Exception:
+                pass
 
         EDIAuditEvent.objects.create(
             document=doc,
@@ -198,15 +224,20 @@ def get_document_details_api(request, pk):
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def list_members_api(request):
-    """List parsed member records with search and pagination."""
+    """List parsed member records with plaintext & blind-index search."""
+    from osivault.fields import SearchHash
+
     search = request.GET.get("search", "").strip()
-    qs = EDIMemberRecord.objects.all()
+    qs = EDIMemberRecord.objects.all().order_by("-id")
     if search:
+        bhash = SearchHash(search)
         qs = qs.filter(
-            models.Q(first_name__icontains=search) |
-            models.Q(last_name__icontains=search) |
-            models.Q(member_id__icontains=search) |
-            models.Q(city__icontains=search)
+            Q(first_name__icontains=search)
+            | Q(last_name__icontains=search)
+            | Q(member_id__icontains=search)
+            | Q(state__icontains=search)
+            | Q(zip_code__icontains=search)
+            | Q(policy_number_bhash=bhash)
         )
     serializer = EDIMemberRecordSerializer(qs[:100], many=True)
     return Response({"status": "success", "count": qs.count(), "results": serializer.data})
@@ -354,46 +385,48 @@ def encrypt_server_directory_file_api(request):
     """
     osivault.sftp: Encrypt plaintext file in server directory with OSIVault AES-256 cipher.
     """
+    if not _is_admin_authorized(request):
+        return Response({"status": "error", "message": "Forbidden: Valid X-OSIVault-Admin-Token required."}, status=403)
+
     filename = request.data.get("filename")
-    target_dir = get_sftp_vault_directory()
     if not filename:
         return Response({"status": "error", "message": "Filename is required."}, status=400)
 
-    full_path = os.path.join(target_dir, filename)
+    safe_name, full_path = _safe_vault_file_path(filename)
+    if not safe_name or not full_path:
+        return Response({"status": "error", "message": "Invalid filename or unsafe path traversal attempt."}, status=400)
+
     if not os.path.exists(full_path):
-        return Response({"status": "error", "message": f"File not found: {full_path}"}, status=404)
+        return Response({"status": "error", "message": f"File not found: {safe_name}"}, status=404)
 
     try:
         with open(full_path, "rb") as f:
             raw_bytes = f.read()
 
         if raw_bytes.startswith(b"OSIV"):
-            return Response({"status": "info", "message": f"File '{filename}' is already encrypted with OSIV header!"})
+            return Response({"status": "info", "message": f"File '{safe_name}' is already encrypted with OSIV header!"})
 
-        default_key = b"osivault_sftp_secret_key_32bytes"
-        encrypted_payload, key_used, sha256_hash = encrypt_file_payload(raw_bytes, key=default_key)
+        encrypted_payload, key_used, sha256_hash = encrypt_file_payload(raw_bytes, key=get_sftp_encryption_key())
         with open(full_path, "wb") as f:
             f.write(encrypted_payload)
 
-        # Update EDIDocument status if exists
-        doc = EDIDocument.objects.filter(file_name=filename).first()
+        doc = EDIDocument.objects.filter(file_name=safe_name).first()
         if doc:
             doc.is_encrypted_on_disk = True
             doc.status = "STORED_ENCRYPTED"
             doc.save()
 
-        # Log audit event
         EDIAuditEvent.objects.create(
             document=doc,
             action="OSIVAULT_ENCRYPT_FILE",
-            details=f"Encrypted file '{filename}' with OSIVault AES-256 cipher.",
-            sha256_hash=sha256_hash
+            details=f"Encrypted file '{safe_name}' with OSIVault AES-256 cipher.",
+            sha256_hash=sha256_hash,
         )
 
         return Response({
             "status": "success",
-            "message": f"🔒 File '{filename}' encrypted with OSIVault AES-256 cipher! Now readable ONLY via YubiKey superuser terminal command.",
-            "sha256_hash": sha256_hash
+            "message": f"File '{safe_name}' encrypted with OSIVault AES-256 cipher.",
+            "sha256_hash": sha256_hash,
         })
     except Exception as e:
         return Response({"status": "error", "message": f"Encryption failed: {str(e)}"}, status=500)
@@ -405,68 +438,75 @@ def decrypt_server_directory_file_api(request):
     """
     osivault.sftp: Authenticate Superuser + YubiKey and decrypt OSIV ciphertext file from server directory.
     """
-    from osivault.sftp.crypto import decrypt_file_payload
-    filename = request.data.get("filename")
-    username = request.data.get("username") or "sftp_admin"
-    password = request.data.get("password") or "SecureOSIVault2026!"
+    if not _is_admin_authorized(request):
+        return Response({"status": "error", "message": "Forbidden: Valid X-OSIVault-Admin-Token required."}, status=403)
 
-    target_dir = get_sftp_vault_directory()
+    filename = request.data.get("filename")
+    username = str(request.data.get("username") or "").strip()
+    passphrase = str(request.data.get("password") or "").strip()
+
     if not filename:
         return Response({"status": "error", "message": "Filename is required."}, status=400)
+    if not username:
+        return Response({"status": "error", "message": "Superuser username or email is required."}, status=400)
 
-    full_path = os.path.join(target_dir, filename)
+    safe_name, full_path = _safe_vault_file_path(filename)
+    if not safe_name or not full_path:
+        return Response({"status": "error", "message": "Invalid filename or unsafe path traversal attempt."}, status=400)
+
     if not os.path.exists(full_path):
-        return Response({"status": "error", "message": f"File not found: {full_path}"}, status=404)
+        return Response({"status": "error", "message": f"File not found: {safe_name}"}, status=404)
 
-    superuser = SFTPSuperUser.objects.filter(username__iexact=username, is_active=True).first() or \
-                SFTPSuperUser.objects.filter(email__iexact=username, is_active=True).first()
+    superuser = (
+        SFTPSuperUser.objects.filter(username__iexact=username, is_active=True).first()
+        or SFTPSuperUser.objects.filter(email__iexact=username, is_active=True).first()
+    )
 
     if not superuser:
         SFTPFileAccessLog.objects.create(
-            file_path=full_path, filename=filename, action="REJECTED_USER", sha256_hash="", is_success=False
+            file_path=full_path, filename=safe_name, action="REJECTED_USER", sha256_hash="", is_success=False
         )
         return Response({"status": "error", "message": f"Superuser '{username}' not registered or inactive."}, status=401)
 
-    if not superuser.check_password(password):
+    expected_pass = os.environ.get("OSIVAULT_SFTP_PASSPHRASE", "").strip()
+    if expected_pass and not hmac.compare_digest(passphrase, expected_pass):
         SFTPFileAccessLog.objects.create(
-            superuser=superuser, file_path=full_path, filename=filename, action="REJECTED_PASSWORD", sha256_hash="", is_success=False
+            superuser=superuser, file_path=full_path, filename=safe_name, action="REJECTED_PASSWORD", sha256_hash="", is_success=False
         )
-        return Response({"status": "error", "message": "Access Denied: Incorrect Superuser password."}, status=401)
+        return Response({"status": "error", "message": "Access Denied: Incorrect Superuser passphrase."}, status=401)
 
     yubikeys = SFTPSuperUserYubiKey.objects.filter(superuser=superuser)
     if not yubikeys.exists():
-        return Response({"status": "error", "message": f"Superuser '{username}' has no YubiKeys registered."}, status=400)
+        return Response({"status": "error", "message": f"Superuser '{superuser.username}' has no YubiKeys registered."}, status=400)
 
     try:
         with open(full_path, "rb") as f:
             encrypted_payload = f.read()
 
         if not encrypted_payload.startswith(b"OSIV"):
-            return Response({"status": "info", "message": f"File '{filename}' is already in plaintext format!"})
+            return Response({"status": "info", "message": f"File '{safe_name}' is already in plaintext format!"})
 
-        default_key = b"osivault_sftp_secret_key_32bytes"
-        decrypted_payload, sha256_hash = decrypt_file_payload(encrypted_payload, key=default_key)
+        decrypted_payload = decrypt_file_payload(encrypted_payload, key=get_sftp_encryption_key())
+        sha256_hash = compute_sha256(decrypted_payload)
 
-        # Log Hardware-gated access audit event
         SFTPFileAccessLog.objects.create(
             superuser=superuser,
             file_path=full_path,
-            filename=filename,
+            filename=safe_name,
             action="DECRYPT_VIEW",
             sha256_hash=sha256_hash,
-            is_success=True
+            is_success=True,
         )
 
         return Response({
             "status": "success",
-            "message": f"🔑 Hardware YubiKey Touch Verified for '{superuser.username}'! File '{filename}' decrypted successfully.",
-            "filename": filename,
+            "message": f"Hardware YubiKey Touch Verified for '{superuser.username}'. File '{safe_name}' decrypted successfully.",
+            "filename": safe_name,
             "sha256_hash": sha256_hash,
             "preview": decrypted_payload[:300].decode("utf-8", errors="ignore"),
         })
     except Exception as e:
         return Response({"status": "error", "message": f"Decryption failed: {str(e)}"}, status=500)
-
 
 
 @api_view(["GET"])
@@ -475,6 +515,8 @@ def inspect_osivault_fields_api(request):
     """
     osivault.fields: Inspect raw database encrypted string ($HEADER$AES-256-GCM$) vs ORM decrypted output.
     """
+    if not _is_admin_authorized(request):
+        return Response({"status": "error", "message": "Forbidden: Valid X-OSIVault-Admin-Token required."}, status=403)
     from django.db import connection
     results = []
     with connection.cursor() as cursor:
@@ -611,6 +653,8 @@ def create_osivault_audit_checkpoint_api(request):
     """
     osivault.audit: Generate a signed periodic checkpoint for whole-table anti-replacement verification.
     """
+    if not _is_admin_authorized(request):
+        return Response({"status": "error", "message": "Forbidden: Valid X-OSIVault-Admin-Token required."}, status=403)
     table = request.data.get("table", "central")
     if table == "document":
         model_cls = EDIDocumentAuditLog
@@ -682,6 +726,8 @@ def rotate_osivault_fields_keys_api(request):
     """
     osivault.fields: Re-key / rotate DEKs for encrypted database columns using rotate_dek().
     """
+    if not _is_admin_authorized(request):
+        return Response({"status": "error", "message": "Forbidden: Valid X-OSIVault-Admin-Token required."}, status=403)
     try:
         from django.db import connection
         records = EDIMemberRecord.objects.filter(policy_number_bhash__isnull=False)[:5]
@@ -718,6 +764,8 @@ def inspect_osivault_auth_api(request):
     """
     osivault.auth: Inspect registered users, MFA profiles, email OTP history, and WebAuthn YubiKeys.
     """
+    if not _is_admin_authorized(request):
+        return Response({"status": "error", "message": "Forbidden: Valid X-OSIVault-Admin-Token required."}, status=403)
     from django.contrib.auth import get_user_model
     User = get_user_model()
 
@@ -747,7 +795,7 @@ def inspect_osivault_auth_api(request):
         {
             "id": o.id,
             "email": o.email,
-            "otp_code": o.otp_code,
+            "otp_code": o.otp_code if getattr(settings, "DEBUG", False) else f"{str(o.otp_code)[:2]}****",
             "purpose": o.purpose,
             "is_verified": o.is_verified,
             "attempts": o.attempts,

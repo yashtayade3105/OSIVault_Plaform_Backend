@@ -1,8 +1,27 @@
 import os
 import hashlib
+import base64
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 DEFAULT_KEY = b"osivault_sftp_secret_key_32bytes"
+
+
+def get_sftp_encryption_key(override_key: bytes | None = None) -> bytes:
+    """Resolves a 32-byte AES-256-GCM key from override, OSIVAULT_SFTP_KEY env var, or dev default."""
+    if override_key is not None:
+        return override_key[:32].ljust(32, b"\0")
+
+    env_val = os.environ.get("OSIVAULT_SFTP_KEY", "").strip()
+    if env_val:
+        try:
+            decoded = base64.b64decode(env_val)
+            if len(decoded) == 32:
+                return decoded
+        except Exception:
+            pass
+        return env_val.encode("utf-8").ljust(32, b"\0")[:32]
+
+    return DEFAULT_KEY
 
 
 def compute_sha256(data: bytes) -> str:
@@ -30,7 +49,7 @@ class EncryptionResult(bytes):
 
 def encrypt_file_payload(data: bytes, key: bytes = None) -> EncryptionResult:
     """Encrypt file bytes using AES-256-GCM format with OSIV1$ header."""
-    k = key or DEFAULT_KEY
+    k = get_sftp_encryption_key(key)
     aesgcm = AESGCM(k)
     nonce = os.urandom(12)
     aad = b"osivault.sftp.v1"
@@ -40,12 +59,13 @@ def encrypt_file_payload(data: bytes, key: bytes = None) -> EncryptionResult:
     return EncryptionResult(payload, k, enc_hash)
 
 
-
 def decrypt_file_payload(data: bytes, key: bytes = None) -> bytes:
-    """Decrypt file bytes using AES-256-GCM format."""
-    k = key or DEFAULT_KEY
+    """Decrypt file bytes using AES-256-GCM format (supports OSIV1$ and legacy OSIV headers)."""
+    k = get_sftp_encryption_key(key)
     if data.startswith(b"OSIV1$"):
         data = data[6:]
+    elif data.startswith(b"OSIV"):
+        data = data[4:]
     nonce = data[:12]
     ciphertext = data[12:]
     aesgcm = AESGCM(k)

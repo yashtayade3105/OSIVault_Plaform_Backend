@@ -18,6 +18,10 @@ class EncryptedTextField(models.TextField):
         super().__init__(*args, **kwargs)
 
     def get_prep_value(self, value):
+        if value is None:
+            return None
+        if isinstance(value, str) and value.startswith(f"{HEADER_PREFIX}$AES-256-GCM$"):
+            return value
         prep_value = super().get_prep_value(value)
         if prep_value is None:
             return None

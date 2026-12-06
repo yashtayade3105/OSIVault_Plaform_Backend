@@ -3,6 +3,7 @@ Key management and providers for osivault.audit.
 """
 
 import os
+import sys
 import logging
 from typing import Tuple, Optional
 from django.conf import settings
@@ -30,7 +31,7 @@ class EnvVarKeyProvider(KeyProvider):
     """
     Reads HMAC keys from environment variables OSIVAULT_AUDIT_CURRENT_KEY and OSIVAULT_AUDIT_PREVIOUS_KEY.
     In production (DEBUG=False), fails closed if no key is configured.
-    In development (DEBUG=True), logs warning and uses fallback key if unconfigured.
+    In development (DEBUG=True) or Django test runs, logs warning and uses fallback key if unconfigured.
     """
 
     def __init__(
@@ -47,9 +48,9 @@ class EnvVarKeyProvider(KeyProvider):
             key_id = os.environ.get("OSIVAULT_AUDIT_CURRENT_KEY_ID", "key-current")
             return val.encode("utf-8"), key_id
 
-        # Missing key handling
         is_debug = getattr(settings, "DEBUG", False)
-        if is_debug:
+        is_test_run = "test" in sys.argv and not os.environ.get("OSIVAULT_FORCE_STRICT_AUDIT_KEY")
+        if is_debug or is_test_run:
             logger.warning(
                 "DEVELOPMENT FALLBACK KEY IN USE - DO NOT USE IN PRODUCTION! "
                 "No OSIVAULT_AUDIT_CURRENT_KEY configured in environment."
@@ -73,10 +74,20 @@ class InMemoryKeyProvider(KeyProvider):
     In-memory key provider for testing and explicit runtime key rotation.
     """
 
-    def __init__(self, current_key: bytes, current_key_id: str = "k1", previous_key: Optional[bytes] = None, previous_key_id: Optional[str] = None):
+    def __init__(
+        self,
+        current_key: bytes,
+        current_key_id: str = "k1",
+        previous_key: Optional[bytes] = None,
+        previous_key_id: Optional[str] = None,
+    ):
         self.current_key = current_key if isinstance(current_key, bytes) else current_key.encode("utf-8")
         self.current_key_id = current_key_id
-        self.previous_key = (previous_key if isinstance(previous_key, bytes) else previous_key.encode("utf-8")) if previous_key else None
+        self.previous_key = (
+            (previous_key if isinstance(previous_key, bytes) else previous_key.encode("utf-8"))
+            if previous_key
+            else None
+        )
         self.previous_key_id = previous_key_id
 
     def get_current_key(self) -> Tuple[bytes, str]:
@@ -85,12 +96,12 @@ class InMemoryKeyProvider(KeyProvider):
     def get_previous_key(self) -> Tuple[Optional[bytes], Optional[str]]:
         return self.previous_key, self.previous_key_id
 
-    def rotate(self, new_current_key: bytes, new_current_key_id: str = "k2"):
+    def rotate(self, new_current_key: bytes, new_key_id: str = "k2"):
         """Move current to previous, install new current key."""
         self.previous_key = self.current_key
         self.previous_key_id = self.current_key_id
         self.current_key = new_current_key if isinstance(new_current_key, bytes) else new_current_key.encode("utf-8")
-        self.current_key_id = new_current_key_id
+        self.current_key_id = new_key_id
 
 
 # Default global key provider instance

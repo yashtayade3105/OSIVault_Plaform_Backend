@@ -755,10 +755,14 @@ def _execute_live_ingestion(now_local: datetime, hour_slot: str, hour_window_lab
                 return all_db_items
 
             needed_count = max(1, 20 - existing_in_slot)
-            existing_urls: Set[str] = set(CyberThreatArticle.objects.values_list("source_url", flat=True))
+            existing_urls: Set[str] = set(
+                CyberThreatArticle.objects.order_by("-published_at")
+                .values_list("source_url", flat=True)[:5000]
+            )
             existing_titles: Set[str] = {
                 re.sub(r"[^a-z0-9]", "", t[:40].lower())
-                for t in CyberThreatArticle.objects.values_list("title", flat=True)[:2500]
+                for t in CyberThreatArticle.objects.order_by("-published_at")
+                .values_list("title", flat=True)[:2500]
             }
         except Exception:
             existing_in_slot = 0

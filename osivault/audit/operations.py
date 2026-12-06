@@ -46,6 +46,10 @@ class CheckpointVerificationReport:
     live_ok: bool
     failure_reason: Optional[str] = None
 
+    @property
+    def is_valid(self) -> bool:
+        return bool(self.envelope_ok and self.mac_ok and self.chain_ok and self.live_ok)
+
 
 def append(
     model_class: Type[OSIVaultAuditLog],
@@ -196,7 +200,7 @@ def verify_chain(
     if key_provider is None:
         key_provider = get_default_key_provider()
 
-    queryset = model_class.objects.order_by("pk")
+    queryset = model_class.objects.order_by("pk").iterator(chunk_size=1000)
     total_count = 0
     current_key_count = 0
     previous_key_count = 0
@@ -293,6 +297,9 @@ def checkpoint(
     last_row = model_class.objects.order_by("-pk").first()
     last_entry_hash = last_row.entry_hash if last_row else ""
     row_count = model_class.objects.count()
+    table_name = model_class._meta.db_table
+    prev_cp = OSIVaultAuditCheckpoint.objects.filter(table_name=table_name).order_by("-pk").first()
+    previous_checkpoint_hash = prev_cp.checkpoint_hash if prev_cp else ""
 
     envelope = {
         "fmt_ver": FORMAT_VERSION,
@@ -313,9 +320,10 @@ def checkpoint(
     checkpoint_hash = compute_hmac_sha256(key_bytes, payload_bytes)
 
     cp = OSIVaultAuditCheckpoint.objects.create(
-        table_name=model_class._meta.db_table,
+        table_name=table_name,
         last_entry_hash=last_entry_hash,
         row_count=row_count,
+        previous_checkpoint_hash=previous_checkpoint_hash,
         envelope=envelope,
         timestamp=now,
         checkpoint_hash=checkpoint_hash,
