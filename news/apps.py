@@ -24,8 +24,23 @@ class NewsConfig(AppConfig):
         # Always configure SQLite WAL mode on database connection creation
         connection_created.connect(_enable_sqlite_wal_mode, dispatch_uid="osivault_sqlite_wal")
 
-        # Avoid running daemon thread during migrations, tests, Celery processes, or one-off scripts
-        cmd_whitelist_block = ["makemigrations", "migrate", "collectstatic", "test", "shell", "check", "celery", "-c"]
+        # Avoid running daemon thread during migrations, fixtures, tests, Celery processes, or one-off scripts
+        cmd_whitelist_block = [
+            "makemigrations",
+            "migrate",
+            "collectstatic",
+            "dumpdata",
+            "loaddata",
+            "flush",
+            "showmigrations",
+            "createsuperuser",
+            "dbshell",
+            "test",
+            "shell",
+            "check",
+            "celery",
+            "-c",
+        ]
         if any(cmd in sys.argv for cmd in cmd_whitelist_block):
             return
         if "celery" in os.path.basename(sys.argv[0]).lower():

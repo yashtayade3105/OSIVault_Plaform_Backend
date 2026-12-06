@@ -41,6 +41,8 @@ def register_audit_signal(
     resource_type = target_model_class.__name__
 
     def _on_pre_save(sender, instance, **kwargs):
+        if kwargs.get("raw"):
+            return
         instance._osivault_pre_save_snapshot = {}
         if instance.pk is not None:
             existing = target_model_class._default_manager.filter(pk=instance.pk).first()
@@ -71,6 +73,8 @@ def register_audit_signal(
             )
 
     def _on_save(sender, instance, created, **kwargs):
+        if kwargs.get("raw"):
+            return
         actor = str(getattr(instance, actor_field, None) or get_current_actor())
         tenant = str(tenant_name or get_current_tenant())
         resource_id = str(instance.pk)
