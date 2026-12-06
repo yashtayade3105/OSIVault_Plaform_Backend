@@ -101,17 +101,44 @@ TEMPLATES = [
 WSGI_APPLICATION = 'osivault_server.wsgi.application'
 ASGI_APPLICATION = 'osivault_server.asgi.application'
 
-# Database configuration: defaults to WAL-backed SQLite; switches seamlessly to PostgreSQL in production via env vars
-if os.environ.get('DB_ENGINE', '').lower() == 'postgresql' or os.environ.get('PGDATABASE'):
+# Database configuration: supports Neon/Managed PostgreSQL via DATABASE_URL or PG*, falling back to WAL SQLite
+_database_url = os.environ.get('DATABASE_URL', '').strip()
+if _database_url.startswith(('postgres://', 'postgresql://')):
+    from urllib.parse import urlparse, parse_qs, unquote
+    _parsed_db = urlparse(_database_url)
+    _db_query = parse_qs(_parsed_db.query)
+    _sslmode = _db_query.get('sslmode', [None])[0] or os.environ.get('PGSSLMODE', '').strip()
+    if not _sslmode and (_parsed_db.hostname or '').endswith('.neon.tech'):
+        _sslmode = 'require'
+    _pg_options = {'sslmode': _sslmode} if _sslmode else {}
+    DATABASES = {
+        'default': {
+            'ENGINE': 'django.db.backends.postgresql',
+            'NAME': _parsed_db.path.lstrip('/') or 'neondb',
+            'USER': unquote(_parsed_db.username or ''),
+            'PASSWORD': unquote(_parsed_db.password or ''),
+            'HOST': _parsed_db.hostname or '127.0.0.1',
+            'PORT': str(_parsed_db.port or 5432),
+            'CONN_MAX_AGE': 300,
+            'CONN_HEALTH_CHECKS': True,
+            **({'OPTIONS': _pg_options} if _pg_options else {}),
+        }
+    }
+elif os.environ.get('DB_ENGINE', '').lower() == 'postgresql' or os.environ.get('PGDATABASE'):
+    _pg_host = os.environ.get('PGHOST', '127.0.0.1')
+    _sslmode = os.environ.get('PGSSLMODE', '').strip() or ('require' if _pg_host not in ('127.0.0.1', 'localhost') else '')
+    _pg_options = {'sslmode': _sslmode} if _sslmode else {}
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.postgresql',
             'NAME': os.environ.get('PGDATABASE', 'osivault_db'),
             'USER': os.environ.get('PGUSER', 'postgres'),
             'PASSWORD': os.environ.get('PGPASSWORD', ''),
-            'HOST': os.environ.get('PGHOST', '127.0.0.1'),
+            'HOST': _pg_host,
             'PORT': os.environ.get('PGPORT', '5432'),
-            'CONN_MAX_AGE': 600,
+            'CONN_MAX_AGE': 300,
+            'CONN_HEALTH_CHECKS': True,
+            **({'OPTIONS': _pg_options} if _pg_options else {}),
         }
     }
 else:
