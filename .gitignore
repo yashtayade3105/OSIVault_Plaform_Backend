@@ -1,0 +1,41 @@
+# Python bytecode, packaging & virtual environments
+venv/
+.venv/
+env/
+**/__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+dist/
+build/
+.pytest_cache/
+htmlcov/
+.coverage
+
+# Django environment secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+
+# SQLite databases & WAL files
+db.sqlite3
+db.sqlite3-shm
+db.sqlite3-wal
+*.sqlite3*
+
+# Generated static assets, user media & runtime JSON threat archives
+staticfiles/
+media/
+data/
+
+# Celery & background worker artifacts
+celerybeat-schedule*
+celerybeat.pid
+
+# Logs, keys & OS metadata
+*.log
+*.pem
+*.key
+.DS_Store
+Thumbs.db
