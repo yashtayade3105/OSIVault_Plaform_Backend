@@ -66,6 +66,17 @@ class DeploymentReadinessAndHealthTestCase(TestCase):
         self.assertTrue(parsed["CONN_HEALTH_CHECKS"])
         self.assertEqual(parsed["OPTIONS"]["sslmode"], "require")
 
+    def test_neon_pooler_url_with_channel_binding_disables_server_side_cursors(self):
+        script = "import json; from django.conf import settings; print(json.dumps(settings.DATABASES['default'], default=str))"
+        env = os.environ.copy()
+        env["DATABASE_URL"] = "postgresql://neondb_owner:secret123@ep-test-pooler.c-3.us-west-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
+        env["DJANGO_SETTINGS_MODULE"] = "osivault_server.settings"
+        proc = subprocess.run([sys.executable, "-c", script], cwd=str(BACKEND_DIR), env=env, capture_output=True, text=True, check=True)
+        parsed = __import__("json").loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(parsed["ENGINE"], "django.db.backends.postgresql")
+        self.assertTrue(parsed["DISABLE_SERVER_SIDE_CURSORS"])
+        self.assertEqual(parsed["OPTIONS"]["sslmode"], "require")
+
     def test_production_mode_disables_browsable_renderer_and_trusts_frontend_csrf(self):
         script = (
             "import json; "

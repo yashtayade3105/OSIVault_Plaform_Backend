@@ -115,6 +115,7 @@ if _database_url.startswith(('postgres://', 'postgresql://')):
     _sslmode = _db_query.get('sslmode', [None])[0] or os.environ.get('PGSSLMODE', '').strip()
     if not _sslmode and (_parsed_db.hostname or '').endswith('.neon.tech'):
         _sslmode = 'require'
+    _pg_host = _parsed_db.hostname or '127.0.0.1'
     _pg_options = {'sslmode': _sslmode} if _sslmode else {}
     DATABASES = {
         'default': {
@@ -122,10 +123,11 @@ if _database_url.startswith(('postgres://', 'postgresql://')):
             'NAME': _parsed_db.path.lstrip('/') or 'neondb',
             'USER': unquote(_parsed_db.username or ''),
             'PASSWORD': unquote(_parsed_db.password or ''),
-            'HOST': _parsed_db.hostname or '127.0.0.1',
+            'HOST': _pg_host,
             'PORT': str(_parsed_db.port or 5432),
             'CONN_MAX_AGE': 300,
             'CONN_HEALTH_CHECKS': True,
+            **({'DISABLE_SERVER_SIDE_CURSORS': True} if '-pooler' in _pg_host else {}),
             **({'OPTIONS': _pg_options} if _pg_options else {}),
         }
     }
