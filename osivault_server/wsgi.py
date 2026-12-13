@@ -14,3 +14,11 @@ from django.core.wsgi import get_wsgi_application
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'osivault_server.settings')
 
 application = get_wsgi_application()
+
+# Pre-load URLconf & view modules on the main thread before Gunicorn gthread workers accept HTTP requests
+try:
+    from django.urls import get_resolver
+
+    _ = get_resolver().url_patterns
+except Exception:
+    pass

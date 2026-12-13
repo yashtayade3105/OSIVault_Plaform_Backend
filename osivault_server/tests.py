@@ -15,7 +15,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 class DeploymentReadinessAndHealthTestCase(TestCase):
     def test_health_and_api_root_endpoints(self):
         client = APIClient()
-        for url in ["/api/health", "/api/health/", "/api", "/api/"]:
+        for url in ["/", "/api/health", "/api/health/", "/api", "/api/"]:
             res = client.get(url)
             self.assertEqual(res.status_code, status.HTTP_200_OK)
             self.assertEqual(res.data["status"], "HEALTHY")

@@ -84,6 +84,8 @@ def _daemon_worker():
     clock every 10 seconds to ingest 20 brand-new unseen articles right on every hour tick.
     """
     global _daemon_stats
+    # Yield briefly so WSGI/URLConf main-thread initialization finishes cleanly without import lock contention
+    time.sleep(3)
     from news.weekly_archive import to_week_local_dt
 
     logger.info("[HOURLY-AUTONOMOUS-DAEMON] Starting OSIVault Threat Intelligence Scheduler...")

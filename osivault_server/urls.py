@@ -86,6 +86,7 @@ def webauthn_assertion_verify_api(request):
 
 urlpatterns = [
     # Health Check & Root API Index
+    path("", HealthCheckAPIView.as_view(), name="root-health"),
     re_path(r"^api/health/?$", HealthCheckAPIView.as_view(), name="api-health"),
     re_path(r"^api/?$", HealthCheckAPIView.as_view(), name="api-root"),
 
